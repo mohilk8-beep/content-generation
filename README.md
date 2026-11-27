@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 # Scheduled content generation
 
 This project generates one article per run using two API calls: the first
@@ -58,3 +59,6 @@ The workflow runs every Monday at 03:00 UTC and can also be started manually
 from the Actions tab. It commits generated files and the queue status update
 using the repository's `GITHUB_TOKEN` (enable Actions write access in repository
 settings if pushes are blocked).
+=======
+# content-generation
+>>>>>>> 511322327bf17b64cd91e9dc82028be5fdc7dfd0
