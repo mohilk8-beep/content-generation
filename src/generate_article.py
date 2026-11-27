@@ -5,9 +5,8 @@ import os
 import re
 import sys
 import time
-from datetime import datetime
+from datetime import date
 from pathlib import Path
-from zoneinfo import ZoneInfo
 
 from google import genai
 from google.genai import errors as genai_errors
@@ -50,17 +49,9 @@ def read_queue() -> tuple[str, list[dict[str, str]]]:
     return text, rows
 
 
-# Write a topic's status and generation details to its queue row.
-def save_topic_result(
-    queue_text: str,
-    row: dict[str, str],
-    status: str,
-    finished_at: str,
-    intermediate: str = "",
-    final: str = "",
-    run_notes: str = "",
-) -> None:
-    lines = queue_text.splitlines(keepends=True)
+# Update selected fields in a topic's queue row without clearing earlier results.
+def update_queue_row(row: dict[str, str], updates: dict[str, str]) -> None:
+    lines = QUEUE_FILE.read_text(encoding="utf-8").splitlines(keepends=True)
     line_index = int(row["line"])
     header_line = next(
         line
@@ -71,31 +62,37 @@ def save_topic_result(
         header.strip().casefold()
         for header in header_line.strip().strip("|").split("|")
     ]
-
-    intermediate_words = len(intermediate.split()) if intermediate else ""
-    final_words = len(final.split()) if final else ""
-    intermediate_tokens = round(intermediate_words * 1.4) if intermediate else ""
-    final_tokens = round(final_words * 1.4) if final else ""
-    clean_run_notes = (
-        run_notes.replace("|", "\\|")
-        .replace("\r", " ")
-        .replace("\n", " ")
-    )
+    row_cells = [
+        cell.strip()
+        for cell in lines[line_index].strip().strip("|").split("|")
+    ]
     values = {
-        "filename": row["filename"],
-        "status": status,
-        "last run (ist)": finished_at,
-        "initial draft words": str(intermediate_words),
-        "final draft words": str(final_words),
-        "initial draft tokens": str(intermediate_tokens),
-        "final draft tokens": str(final_tokens),
-        "ai provider": PROVIDER,
-        "ai model": MODEL,
-        "run notes": clean_run_notes,
+        header: value
+        for header, value in zip(headers, row_cells)
     }
+
+    for field, value in updates.items():
+        if field == "run notes":
+            value = value.replace("|", "/").replace("\r", " ").replace("\n", " ")
+        values[field] = value
+
     cells = [values.get(header, "") for header in headers]
     lines[line_index] = "| " + " | ".join(cells) + " |\n"
     QUEUE_FILE.write_text("".join(lines), encoding="utf-8")
+
+
+# Mark a topic failed and store the error from its current run.
+def record_run_failure(row: dict[str, str], error: Exception) -> str:
+    error_message = str(error)
+    update_queue_row(
+        row,
+        {
+            "status": "failed",
+            "last run date": date.today().isoformat(),
+            "run notes": error_message,
+        },
+    )
+    return error_message
 
 
 # Fill a prompt template with the supplied values.
@@ -187,15 +184,7 @@ def main() -> int:
     else:
         api_key_name = "OPENAI_API_KEY"
 
-    api_key = os.getenv(api_key_name)
-    if not api_key:
-        print(
-            f"{api_key_name} is required when CONTENT_PROVIDER={PROVIDER}",
-            file=sys.stderr,
-        )
-        return 2
-
-    queue_text, rows = read_queue()
+    _, rows = read_queue()
     active: list[dict[str, str]] = []
     for row in rows:
         if row["status"] == "generate":
@@ -207,6 +196,7 @@ def main() -> int:
     if len(active) != 1:
         raise ValueError("queue.md must have exactly one row with status 'generate'")
 
+    active_row = active[0]
     filename = active[0]["filename"]
     topic_path = (TOPIC_DIR / filename).resolve()
     topic_directory = TOPIC_DIR.resolve()
@@ -226,79 +216,119 @@ def main() -> int:
     intermediate_path = INTERMEDIATE_DIR / f"{name}.md"
     final_path = FINAL_DIR / f"{name}.md"
 
-    if PROVIDER == "gemini":
-        client = genai.Client(api_key=api_key)
-    else:
-        client = OpenAI(api_key=api_key)
-
-    first_prompt = render_prompt(
-        "draft-article.md",
-        topic=topic,
-        context=context,
+    update_queue_row(
+        active_row,
+        {
+            "last run date": date.today().isoformat(),
+            "initial draft words": "",
+            "final draft words": "",
+            "initial draft tokens": "",
+            "final draft tokens": "",
+            "ai provider": PROVIDER,
+            "ai model": MODEL,
+            "run notes": "",
+        },
     )
-    try:
-        first_draft = generate(client, first_prompt)
-    except RuntimeError as error:
-        finished_at = datetime.now(ZoneInfo("Asia/Kolkata")).isoformat(timespec="seconds")
-        save_topic_result(
-            queue_text,
-            active[0],
-            "failed",
-            finished_at,
-            run_notes=str(error),
+
+    api_key = os.getenv(api_key_name)
+    if not api_key:
+        error_message = record_run_failure(
+            active_row,
+            RuntimeError(
+                f"{api_key_name} is required when CONTENT_PROVIDER={PROVIDER}"
+            ),
         )
-        print(error, file=sys.stderr)
+        print(error_message, file=sys.stderr)
+        return 2
+
+    try:
+        if PROVIDER == "gemini":
+            client = genai.Client(api_key=api_key)
+        else:
+            client = OpenAI(api_key=api_key)
+
+        first_prompt = render_prompt(
+            "draft-article.md",
+            topic=topic,
+            context=context,
+        )
+        first_draft = generate(client, first_prompt)
+    except Exception as error:
+        error_message = record_run_failure(active_row, error)
+        print(error_message, file=sys.stderr)
         print(
             f"Marked {filename} as failed. Set its status to generate in "
             "input/queue.md to retry.",
             file=sys.stderr,
         )
         return 1
-    INTERMEDIATE_DIR.mkdir(
-        parents=True,
-        exist_ok=True,
-    )
-    intermediate_path.write_text(first_draft, encoding="utf-8")
 
-    second_prompt = render_prompt(
-        "refine-article.md",
-        topic=topic,
-        context=context,
-        initial_draft=first_draft,
+    initial_draft_words = len(first_draft.split())
+    initial_draft_tokens = round(initial_draft_words * 1.4)
+    update_queue_row(
+        active_row,
+        {
+            "initial draft words": str(initial_draft_words),
+            "initial draft tokens": str(initial_draft_tokens),
+        },
     )
+
     try:
-        final_article = generate(client, second_prompt)
-    except RuntimeError as error:
-        finished_at = datetime.now(ZoneInfo("Asia/Kolkata")).isoformat(timespec="seconds")
-        save_topic_result(
-            queue_text,
-            active[0],
-            "failed",
-            finished_at,
-            intermediate=first_draft,
-            run_notes=str(error),
+        INTERMEDIATE_DIR.mkdir(
+            parents=True,
+            exist_ok=True,
         )
-        print(error, file=sys.stderr)
+        intermediate_path.write_text(first_draft, encoding="utf-8")
+    except Exception as error:
+        error_message = record_run_failure(active_row, error)
+        print(error_message, file=sys.stderr)
+        return 1
+
+    try:
+        second_prompt = render_prompt(
+            "refine-article.md",
+            topic=topic,
+            context=context,
+            initial_draft=first_draft,
+        )
+        final_article = generate(client, second_prompt)
+    except Exception as error:
+        error_message = record_run_failure(active_row, error)
+        print(error_message, file=sys.stderr)
         print(
             f"Marked {filename} as failed. The intermediate draft was saved. "
             "Set its status to generate in input/queue.md to retry.",
             file=sys.stderr,
         )
         return 1
-    FINAL_DIR.mkdir(
-        parents=True,
-        exist_ok=True,
+    final_draft_words = len(final_article.split())
+    final_draft_tokens = round(final_draft_words * 1.4)
+    update_queue_row(
+        active_row,
+        {
+            "final draft words": str(final_draft_words),
+            "final draft tokens": str(final_draft_tokens),
+        },
     )
-    final_path.write_text(final_article, encoding="utf-8")
 
-    finished_at = datetime.now(ZoneInfo("Asia/Kolkata")).isoformat(timespec="seconds")
-    save_topic_result(
-        queue_text,
-        active[0],
-        "completed",
-        finished_at,
-        intermediate=first_draft,
-        final=final_article,
+    try:
+        FINAL_DIR.mkdir(
+            parents=True,
+            exist_ok=True,
+        )
+        final_path.write_text(final_article, encoding="utf-8")
+    except Exception as error:
+        error_message = record_run_failure(active_row, error)
+        print(error_message, file=sys.stderr)
+        return 1
+
+    update_queue_row(
+        active_row,
+        {
+            "status": "completed",
+            "last run date": date.today().isoformat(),
+            "run notes": "",
+        },
     )
 
     lines = QUEUE_FILE.read_text(encoding="utf-8").splitlines(keepends=True)
