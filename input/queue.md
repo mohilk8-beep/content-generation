@@ -27,5 +27,7 @@ fails after the initial draft was created, that draft remains saved.
 
 | Filename | Status | Last run date | Initial draft words | Final draft words | Initial draft tokens | Final draft tokens | AI provider | AI model | Run notes |
 | --- | --- | --- | ---: | ---: | ---: | ---: | --- | --- | --- |
-| test-topic.md | completed | 2026-11-27 | 935 | 928 | 1309 | 1299 | openai | gpt-4.1-mini |  |
-| test-topic-2.md | generate |  |  |  |  |  |  |  |  |
+| 01_channel_aware_pricing.md | completed | 2026-11-28 | 1480 | 1159 | 2072 | 1623 | openai | gpt-4.1-mini |  |
+| 02_multichannel_catalog.md | generate |  |  |  |  |  |  |  |  |
+| 03_shared_inventory_and_overselling.md | queued |  |  |  |  |  |  |  |  |
+| 04_unified_omnichannel_platform.md | queued |  |  |  |  |  |  |  |  |
